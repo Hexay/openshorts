@@ -17,9 +17,12 @@ import re
 import json
 import llm_route  # LLM_ROUTE_TEXT: optional xAI for the text-only JSON calls
 import time
+import uuid
+import hashlib
 import subprocess
 
 from ffmpeg_utils import video_encode_args, DELIVERY, mark_ai_generated
+from jsonfile import write_json_atomic
 import httpx
 from urllib.parse import urljoin
 from typing import Optional, List, Dict, Callable
@@ -596,17 +599,145 @@ RULES:
 # Phase 2: Asset Generation
 # ═══════════════════════════════════════════════════════════════════════
 
-def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) -> dict:
+# From here after its submit, a job that still cannot be collected stops blocking retries.
+FAL_GIVE_UP_SECONDS = 3600
+
+
+class _FalJobOver(Exception):
+    """The job can never give a result: it failed, or fal.ai does not know it."""
+
+
+class _FalKeyRefused(Exception):
+    """Says nothing about the job: it stays noted, however old, for a working key."""
+
+
+def _fal_get(url: str, timeout: float, headers: Optional[dict] = None) -> httpx.Response:
+    """GET, repeated after a lost connection, 408, 429 or 5xx. Never for a submit."""
+    for wait in (2, 5, 15, None):
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.get(url, headers=headers)
+            if wait is None or (resp.status_code not in (408, 429) and resp.status_code < 500):
+                return resp
+            problem = f"HTTP {resp.status_code}"
+        except httpx.TransportError as e:
+            if wait is None:
+                raise
+            problem = repr(e)
+        print(f"[fal.ai] Read failed ({problem}), again in {wait}s")
+        time.sleep(wait)
+
+
+def _write_file(path: str, data: bytes) -> None:
+    """Write whole or not at all: a retry takes any non-empty file as finished."""
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _fal_job_path(output_path: str) -> str:
+    """Note of the paid job behind `output_path`. A dotfile: /videos never serves it."""
+    folder, name = os.path.split(output_path)
+    return os.path.join(folder, f".{name}.fal.json")
+
+
+def _fal_saved_job(output_path: str, inputs: str) -> Optional[dict]:
+    """The job already bought for this file with these very inputs, if any."""
+    try:
+        with open(_fal_job_path(output_path)) as f:
+            job = json.load(f)
+        return job if job["inputs"] == inputs else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _fal_forget_job(output_path: str) -> None:
+    try:
+        os.remove(_fal_job_path(output_path))
+    except FileNotFoundError:
+        pass
+
+
+def _fal_forget_old_job(output_path: str) -> None:
+    """After a failed collection: let the next retry buy again if the job is old
+    enough. A submit time that is missing or makes no sense counts as old."""
+    try:
+        with open(_fal_job_path(output_path)) as f:
+            job = json.load(f)
+    except (OSError, ValueError):
+        return
+    try:
+        # abs: a clock set back a little must not cost a fresh job.
+        if abs(time.time() - job["submitted"]) < FAL_GIVE_UP_SECONDS:
+            return
+    except (KeyError, TypeError, OverflowError):
+        pass
+    print(f"[fal.ai] Giving up on job {job['request_id']}: still not collected and no longer recent. "
+          "It may be billed; the next retry submits a new one.")
+    _fal_forget_job(output_path)
+
+
+def _fal_save(url: str, output_path: str, timeout: float = 180.0) -> None:
+    """Download a finished file and store it; only then forget its job."""
+    try:
+        resp = _fal_get(url, timeout)
+        if resp.status_code in (404, 410):
+            _fal_forget_job(output_path)  # deleted at fal.ai: asking again cannot help
+        content_type = resp.headers.get("content-type", "")
+        if resp.status_code != 200 or not resp.content or content_type.startswith(("text/", "application/json")):
+            raise Exception(f"fal.ai download failed (HTTP {resp.status_code}, "
+                            f"{len(resp.content)} bytes, {content_type or 'no content type'})")
+    except Exception:
+        _fal_forget_old_job(output_path)
+        raise
+    _write_file(output_path, resp.content)
+    _fal_forget_job(output_path)
+
+
+def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600,
+             files: Optional[Dict[str, str]] = None, output_path: Optional[str] = None) -> dict:
     """
     Submit a job to fal.ai queue, poll for completion, return result.
     Uses the URLs returned by the submit response (as per fal.ai docs).
+
+    files: {input name: local path}, uploaded just before the submit.
+    output_path: where the caller will _fal_save the result. Until then the job
+    is noted next to it, and a call with the same model, inputs and file
+    contents collects that job instead of buying another.
     """
+    files = files or {}
+    if output_path:
+        digest = hashlib.sha256(json.dumps([model_id, input_data], sort_keys=True).encode())
+        for name, path in sorted(files.items()):
+            with open(path, "rb") as f:
+                digest.update(f"{name}:{hashlib.sha256(f.read()).hexdigest()}".encode())
+        inputs = digest.hexdigest()
+
+        job = _fal_saved_job(output_path, inputs)
+        if job:
+            print(f"[fal.ai] Collecting the job already bought: {job['request_id']}")
+            try:
+                return _fal_result(job, fal_key, timeout)
+            except _FalJobOver as e:
+                print(f"[fal.ai] {e}. Submitting a new one.")
+                _fal_forget_job(output_path)
+            except _FalKeyRefused:
+                raise
+            except Exception:
+                _fal_forget_old_job(output_path)
+                raise
+
+    input_data = {**input_data, **{name: _fal_upload_file(path, fal_key) for name, path in files.items()}}
     headers = {
         "Authorization": f"Key {fal_key}",
         "Content-Type": "application/json",
     }
 
-    # ── Step 1: Submit to queue ──
     submit_url = f"{FAL_QUEUE_BASE}/{model_id}"
     print(f"[fal.ai] Submitting to {submit_url}...")
 
@@ -628,38 +759,90 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
         return submit_data
 
     # Use the URLs from the submit response (guaranteed correct per docs)
-    status_url = submit_data.get("status_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status")
-    response_url = submit_data.get("response_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}")
+    job = {
+        "model_id": model_id,
+        "request_id": request_id,
+        "status_url": submit_data.get("status_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}/status"),
+        "response_url": submit_data.get("response_url", f"{FAL_QUEUE_BASE}/{model_id}/requests/{request_id}"),
+    }
 
     print(f"[fal.ai] Queued: {request_id}")
-    print(f"[fal.ai] Status URL: {status_url}")
+    print(f"[fal.ai] Status URL: {job['status_url']}")
 
-    # ── Step 2: Poll for completion ──
+    if output_path:
+        try:
+            write_json_atomic(_fal_job_path(output_path), {**job, "inputs": inputs, "submitted": time.time()})
+        except OSError as e:
+            print(f"[fal.ai] Could not note job {request_id}, a retry would buy it again: {e}")
+
+    try:
+        return _fal_result(job, fal_key, timeout)
+    except _FalJobOver:
+        if output_path:
+            _fal_forget_job(output_path)
+        raise
+
+
+def _fal_has_media(result: dict) -> bool:
+    for key in ("video", "video_url", "images", "output"):
+        media = result.get(key)
+        if isinstance(media, list):
+            media = media[0] if media else None
+        if isinstance(media, dict):
+            media = media.get("url")
+        if media:
+            return True
+    return False
+
+
+def _fal_result(job: dict, fal_key: str, timeout: int) -> dict:
+    """Poll a submitted job and return its result. Raises _FalJobOver when there
+    will never be one; after any other error the same job can be asked again."""
+    model_id, request_id = job["model_id"], job["request_id"]
     poll_headers = {"Authorization": f"Key {fal_key}"}
     start = time.time()
+    unknown = 0
 
     while time.time() - start < timeout:
         elapsed = int(time.time() - start)
         try:
             with httpx.Client(timeout=30.0) as client:
-                poll_resp = client.get(f"{status_url}?logs=1", headers=poll_headers)
-            status_data = poll_resp.json()
+                poll_resp = client.get(f"{job['status_url']}?logs=1", headers=poll_headers)
+            refused = poll_resp.status_code in (401, 403)
+            status_data = {} if refused else poll_resp.json()
         except Exception as e:
             print(f"[fal.ai] Poll error (retrying): {e}")
             time.sleep(5)
             continue
 
+        if refused:
+            raise _FalKeyRefused(f"fal.ai refused the key ({poll_resp.status_code}) for job {request_id}")
+
+        # Three in a row: one stray 404 must not give up a paid job.
+        unknown = unknown + 1 if poll_resp.status_code == 404 else 0
+        if unknown == 3:
+            raise _FalJobOver(f"fal.ai does not know job {request_id}")
+
         status = status_data.get("status", "UNKNOWN")
+        error = status_data.get("error")
+
+        # fal.ai reports a failed job as COMPLETED with an error.
+        if status in ("FAILED", "CANCELLED") or (status == "COMPLETED" and error):
+            raise _FalJobOver(f"fal.ai job {request_id} failed: {error or status}")
 
         if status == "COMPLETED":
             print(f"[fal.ai] ✅ Completed in {elapsed}s! Fetching result...")
-            with httpx.Client(timeout=120.0) as client:
-                result_resp = client.get(response_url, headers=poll_headers)
-                return result_resp.json()
-
-        elif status in ("FAILED", "CANCELLED"):
-            error = status_data.get("error", "unknown error")
-            raise Exception(f"fal.ai job {status}: {error}")
+            resp = _fal_get(job["response_url"], 120.0, poll_headers)
+            if resp.status_code in (404, 422, 499):  # expired, input rejected, cancelled
+                raise _FalJobOver(f"fal.ai job {request_id} has no result ({resp.status_code}): {resp.text[:300]}")
+            if resp.status_code in (401, 403):
+                raise _FalKeyRefused(f"fal.ai refused the key ({resp.status_code}) for job {request_id}")
+            if resp.status_code != 200:
+                raise Exception(f"fal.ai result error ({resp.status_code}) for job {request_id}: {resp.text[:300]}")
+            result = resp.json()
+            if not _fal_has_media(result):
+                raise _FalJobOver(f"fal.ai job {request_id} finished without media: {list(result.keys())}")
+            return result
 
         # Log progress
         queue_pos = status_data.get("queue_position", "")
@@ -667,7 +850,7 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
         print(f"[fal.ai] {model_id}: {status}{pos_info} ({elapsed}s)")
         time.sleep(5)
 
-    raise Exception(f"fal.ai job timed out after {timeout}s for {model_id}")
+    raise Exception(f"fal.ai job {request_id} timed out after {timeout}s for {model_id}")
 
 
 def _fal_upload_file(file_path: str, fal_key: str) -> str:
@@ -760,10 +943,7 @@ def generate_actor_images(
             raise Exception(f"No images in actor result: {list(result.keys())}")
         img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
         img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img_url)
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
+        _fal_save(img_url, img_path, timeout=60.0)
         print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
         return img_path
 
@@ -832,8 +1012,7 @@ def generate_voiceover(
         if resp.status_code != 200:
             raise Exception(f"ElevenLabs TTS error ({resp.status_code}): {resp.text}")
 
-        with open(output_path, "wb") as f:
-            f.write(resp.content)
+        _write_file(output_path, resp.content)
 
     print(f"[SaaSShorts] ✅ Voiceover: {output_path}")
     return output_path
@@ -876,15 +1055,9 @@ def generate_talking_head(
     """Generate talking head video using Kling Avatar v2 Standard on fal.ai."""
     print(f"[SaaSShorts] 🗣️ Generating talking head (Kling Avatar v2)...")
 
-    # Upload image and audio to fal.ai CDN
-    image_url = _fal_upload_file(image_path, fal_key)
-    audio_url = _fal_upload_file(audio_path, fal_key)
-
     result = _fal_run(
         "fal-ai/kling-video/ai-avatar/v2/standard",
         {
-            "image_url": image_url,
-            "audio_url": audio_url,
             "prompt": (
                 "Natural UGC creator talking to camera. Expressive and energetic. "
                 "Subtle hand gestures to emphasize points. Slight head movements and nods. "
@@ -894,15 +1067,11 @@ def generate_talking_head(
         },
         fal_key,
         timeout=600,
+        files={"image_url": image_path, "audio_url": audio_path},
+        output_path=output_path,
     )
 
-    video_url = result["video"]["url"]
-
-    # Download video
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _fal_save(result["video"]["url"], output_path)
 
     print(f"[SaaSShorts] ✅ Talking head: {output_path}")
     return output_path
@@ -926,14 +1095,10 @@ def generate_talking_head_lowcost(
 
     if os.path.exists(hailuo_cache_path) and os.path.getsize(hailuo_cache_path) > 0:
         print(f"[SaaSShorts]   Hailuo clip cached, skipping generation.")
-        hailuo_video_url = _fal_upload_file(hailuo_cache_path, fal_key)
     else:
-        image_url = _fal_upload_file(image_path, fal_key)
-
         hailuo_result = _fal_run(
             "fal-ai/minimax/hailuo-2.3-fast/standard/image-to-video",
             {
-                "image_url": image_url,
                 "prompt": (
                     "Person talking to camera, subtle head nods and natural micro-expressions. "
                     "Gentle head movement, slight shoulder sway. Eye contact with camera. "
@@ -942,6 +1107,8 @@ def generate_talking_head_lowcost(
             },
             fal_key,
             timeout=300,
+            files={"image_url": image_path},
+            output_path=hailuo_cache_path,
         )
 
         print(f"[SaaSShorts]   Hailuo response keys: {list(hailuo_result.keys())}")
@@ -955,25 +1122,18 @@ def generate_talking_head_lowcost(
             raise Exception(f"No video in Hailuo result: {hailuo_result}")
 
         # Save Hailuo clip locally for retry cache
-        with httpx.Client(timeout=180.0) as client:
-            vid_resp = client.get(hailuo_video_url)
-            with open(hailuo_cache_path, "wb") as f:
-                f.write(vid_resp.content)
+        _fal_save(hailuo_video_url, hailuo_cache_path)
 
         print(f"[SaaSShorts]   Hailuo 2.3 Fast 6s clip ready (cached for retry).")
 
-    # Step 2: Upload audio for lip-sync
-    audio_url = _fal_upload_file(audio_path, fal_key)
-
-    # Step 3: VEED Lipsync — high quality lip-sync with loop ($0.20 for 30s)
+    # Step 2: VEED Lipsync — high quality lip-sync with loop ($0.20 for 30s)
     lipsync_result = _fal_run(
         "veed/lipsync",
-        {
-            "video_url": hailuo_video_url,
-            "audio_url": audio_url,
-        },
+        {},
         fal_key,
         timeout=900,
+        files={"video_url": hailuo_cache_path, "audio_url": audio_path},
+        output_path=output_path,
     )
 
     print(f"[SaaSShorts]   VEED Lipsync response keys: {list(lipsync_result.keys())}")
@@ -982,10 +1142,7 @@ def generate_talking_head_lowcost(
     else:
         raise Exception(f"No video in VEED Lipsync result: {lipsync_result}")
 
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(lipsync_video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _fal_save(lipsync_video_url, output_path)
 
     print(f"[SaaSShorts] ✅ Talking head (low cost): {output_path}")
     return output_path
@@ -1012,6 +1169,7 @@ def generate_broll(
         },
         fal_key,
         timeout=300,
+        output_path=img_path,
     )
 
     # Flux 2 Pro returns images in "images" or "output" key
@@ -1020,10 +1178,7 @@ def generate_broll(
         raise Exception(f"No images in b-roll result: {list(result.keys())}")
     img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
 
-    with httpx.Client(timeout=60.0) as client:
-        img_resp = client.get(img_url)
-        with open(img_path, "wb") as f:
-            f.write(img_resp.content)
+    _fal_save(img_url, img_path, timeout=60.0)
 
     # Step 2: Ken Burns effect — slow zoom in with slight pan
     fps = 30
